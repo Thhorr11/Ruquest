@@ -1,8 +1,24 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Check, Dumbbell, Info, Play, RefreshCw, SkipForward } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Dumbbell,
+  Info,
+  Play,
+  RefreshCw,
+  SkipForward,
+  Smartphone,
+  Timer,
+} from "lucide-react";
 import { useWorkspace } from "@/hooks/use-workspace-data";
+import { useWakeLock } from "@/hooks/use-wake-lock";
+import {
+  RestTimerBar,
+  type RestTimerState,
+} from "@/components/training/rest-timer-bar";
+import { playChime, triggerHaptic } from "@/lib/running/audio-coach";
 import {
   EXERCISE_CATALOG,
   MUSCLE_GROUP_LABELS,
@@ -34,6 +50,7 @@ interface ActiveExerciseRow {
   setsCompleted: number;
   repsPerSet: number[];
   loadPerSet: number[];
+  completedSets: boolean[];
   skipped: boolean;
 }
 
@@ -54,6 +71,9 @@ export default function TrainPage() {
   const [sessionRpe, setSessionRpe] = useState("6");
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
+  const [restTimer, setRestTimer] = useState<RestTimerState | null>(null);
+  const [restSoundEnabled, setRestSoundEnabled] = useState(true);
+  const [keepScreenAwake, setKeepScreenAwake] = useState(true);
   const [completionSummary, setCompletionSummary] = useState<{
     name: string;
     sets: number;
@@ -63,6 +83,7 @@ export default function TrainPage() {
   const [error, setError] = useState<string | null>(null);
 
   const latestRecovery = recoveryLogs[0] ?? null;
+  const wakeLock = useWakeLock(keepScreenAwake && Boolean(activeTemplateName));
 
   useEffect(() => {
     if (!activeTemplateName) return;
@@ -71,6 +92,23 @@ export default function TrainPage() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [activeTemplateName]);
+
+  // Countdown tick for active rest timer
+  useEffect(() => {
+    if (!restTimer || restTimer.paused || restTimer.finished) return;
+    const id = window.setInterval(() => {
+      setRestTimer((prev) => {
+        if (!prev || prev.paused || prev.finished) return prev;
+        if (prev.remainingSeconds <= 1) {
+          if (restSoundEnabled) playChime("complete");
+          triggerHaptic([110, 70, 110]);
+          return { ...prev, remainingSeconds: 0, finished: true };
+        }
+        return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [restTimer, restSoundEnabled]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -112,6 +150,7 @@ export default function TrainPage() {
           setsCompleted: item.target_sets,
           repsPerSet: Array.from({ length: item.target_sets }, () => item.target_reps),
           loadPerSet: Array.from({ length: item.target_sets }, () => 0),
+          completedSets: Array.from({ length: item.target_sets }, () => false),
           skipped: false,
         };
       })
@@ -122,8 +161,69 @@ export default function TrainPage() {
     setStartedAt(new Date().toISOString());
     setElapsedSeconds(0);
     setRows(mapped);
+    setRestTimer(null);
     setNotes("");
   }
+
+  function startRestTimer(exerciseName: string, seconds: number, nextSetLabel: string) {
+    const safeSeconds = Math.max(10, Math.min(300, Math.round(seconds)));
+    setRestTimer({
+      exerciseName,
+      nextSetLabel,
+      totalSeconds: safeSeconds,
+      remainingSeconds: safeSeconds,
+      paused: false,
+      finished: false,
+    });
+  }
+
+  function toggleSetComplete(rowIdx: number, setIdx: number) {
+    const targetRow = rows[rowIdx];
+    if (!targetRow) return;
+    const willBeDone = !targetRow.completedSets[setIdx];
+
+    setRows((prev) =>
+      prev.map((row, i) => {
+        if (i !== rowIdx) return row;
+        const nextDone = [...row.completedSets];
+        nextDone[setIdx] = willBeDone;
+        return { ...row, completedSets: nextDone };
+      })
+    );
+
+    if (willBeDone) {
+      triggerHaptic(35);
+      const hasMoreSetsInExercise = setIdx + 1 < targetRow.setsCompleted;
+      const nextLabel = hasMoreSetsInExercise
+        ? `Rest before Set ${setIdx + 2}`
+        : "Rest before next exercise";
+      startRestTimer(targetRow.exercise.name, targetRow.exercise.rest_seconds, nextLabel);
+    }
+  }
+
+  function adjustRestTimer(delta: number) {
+    setRestTimer((prev) => {
+      if (!prev) return null;
+      const nextRemaining = Math.max(5, Math.min(300, prev.remainingSeconds + delta));
+      return {
+        ...prev,
+        remainingSeconds: nextRemaining,
+        totalSeconds: Math.max(prev.totalSeconds, nextRemaining),
+        finished: false,
+      };
+    });
+  }
+
+  const activeSessionProgress = useMemo(() => {
+    const activeRows = rows.filter((r) => !r.skipped);
+    const totalSets = activeRows.reduce((sum, r) => sum + r.setsCompleted, 0);
+    const doneSets = activeRows.reduce(
+      (sum, r) => sum + r.completedSets.slice(0, r.setsCompleted).filter(Boolean).length,
+      0
+    );
+    const pct = totalSets > 0 ? Math.round((doneSets / totalSets) * 100) : 0;
+    return { totalSets, doneSets, pct };
+  }, [rows]);
 
   function updateSetCount(idx: number, nextSets: number) {
     const clamped = Math.max(1, Math.min(6, nextSets));
@@ -137,6 +237,10 @@ export default function TrainPage() {
           setsCompleted: clamped,
           repsPerSet: Array.from({ length: clamped }, (_, s) => row.repsPerSet[s] ?? baseRep),
           loadPerSet: Array.from({ length: clamped }, (_, s) => row.loadPerSet[s] ?? baseLoad),
+          completedSets: Array.from(
+            { length: clamped },
+            (_, s) => row.completedSets[s] ?? false
+          ),
         };
       })
     );
@@ -233,6 +337,7 @@ export default function TrainPage() {
       setActiveTemplateName(null);
       setActiveTemplateCode(null);
       setRows([]);
+      setRestTimer(null);
       await refresh();
     } catch {
       await enqueueSyncItem({
@@ -252,6 +357,7 @@ export default function TrainPage() {
       });
       setActiveTemplateName(null);
       setRows([]);
+      setRestTimer(null);
       await refresh();
     } finally {
       setSaving(false);
@@ -259,7 +365,7 @@ export default function TrainPage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className={`space-y-6 ${restTimer ? "pb-36 lg:pb-28" : ""}`}>
       <div>
         <h1 className="text-2xl font-extrabold tracking-tight">Home Strength Training</h1>
         <p className="mt-1 text-sm text-[var(--text-secondary)]">
@@ -294,8 +400,21 @@ export default function TrainPage() {
               <StatusTag tone="accent">Active Session</StatusTag>
               <h2 className="mt-1.5 text-xl font-extrabold">{activeTemplateName}</h2>
             </div>
-            <div className="flex items-center gap-3">
-              <span className="font-telemetry rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-base font-bold">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={keepScreenAwake}
+                onClick={() => setKeepScreenAwake((prev) => !prev)}
+                className={`surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border px-3 text-xs font-semibold ${
+                  keepScreenAwake
+                    ? "border-[var(--status-success)]/50 bg-[var(--status-success-soft)] text-[var(--status-success)]"
+                    : "border-[var(--border-control)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{wakeLock.active ? "Awake" : keepScreenAwake ? "Awake On" : "Awake Off"}</span>
+              </button>
+              <span className="font-telemetry rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-base font-bold">
                 {formatDuration(elapsedSeconds)}
               </span>
               <Button
@@ -304,10 +423,37 @@ export default function TrainPage() {
                 onClick={() => {
                   setActiveTemplateName(null);
                   setRows([]);
+                  setRestTimer(null);
                 }}
               >
                 Cancel
               </Button>
+            </div>
+          </div>
+
+          {/* Live Session Set Completion Progress */}
+          <div className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+              <span className="text-[var(--text-secondary)]">
+                Tap Done after each set to auto-start your rest countdown
+              </span>
+              <span className="font-telemetry text-[var(--accent)]">
+                {activeSessionProgress.doneSets}/{activeSessionProgress.totalSets} sets (
+                {activeSessionProgress.pct}%)
+              </span>
+            </div>
+            <div
+              className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]"
+              role="progressbar"
+              aria-valuenow={activeSessionProgress.pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Workout set progress"
+            >
+              <div
+                className="xp-bar-fill h-full rounded-full bg-[var(--accent)]"
+                style={{ width: `${activeSessionProgress.pct}%` }}
+              />
             </div>
           </div>
 
@@ -344,10 +490,26 @@ export default function TrainPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {!row.skipped && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            startRestTimer(
+                              row.exercise.name,
+                              row.exercise.rest_seconds,
+                              `Rest (${row.exercise.rest_seconds}s)`
+                            )
+                          }
+                          className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--bg-muted)]"
+                        >
+                          <Timer className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Rest {row.exercise.rest_seconds}s</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setSelectedExercise(row.exercise)}
-                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold hover:bg-[var(--bg-muted)]"
+                        className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold hover:bg-[var(--bg-muted)]"
                       >
                         <Info className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Form</span>
@@ -355,7 +517,7 @@ export default function TrainPage() {
                       <button
                         type="button"
                         onClick={() => toggleSkip(idx)}
-                        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold hover:bg-[var(--bg-muted)]"
+                        className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold hover:bg-[var(--bg-muted)]"
                       >
                         <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{row.skipped ? "Restore" : "Skip"}</span>
@@ -396,56 +558,78 @@ export default function TrainPage() {
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        {row.repsPerSet.map((repVal, sIdx) => (
-                          <div
-                            key={sIdx}
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5"
-                          >
-                            <p className="mb-1.5 text-xs font-bold text-[var(--text-secondary)]">
-                              Set {sIdx + 1}
-                            </p>
-                            <div className="grid grid-cols-2 gap-2">
-                              <div>
-                                <label
-                                  htmlFor={`rep-${idx}-${sIdx}`}
-                                  className="block text-[11px] text-[var(--text-secondary)]"
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        {row.repsPerSet.map((repVal, sIdx) => {
+                          const isSetDone = Boolean(row.completedSets[sIdx]);
+                          return (
+                            <div
+                              key={sIdx}
+                              className={`surface-enter rounded-[12px] border p-3 ${
+                                isSetDone
+                                  ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/35"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                              }`}
+                            >
+                              <div className="mb-2 flex items-center justify-between gap-2">
+                                <p className="text-xs font-bold text-[var(--text-secondary)]">
+                                  Set {sIdx + 1}
+                                </p>
+                                <button
+                                  type="button"
+                                  aria-pressed={isSetDone}
+                                  onClick={() => toggleSetComplete(idx, sIdx)}
+                                  className={`surface-enter inline-flex min-h-11 items-center gap-1 rounded-[10px] px-2.5 text-xs font-bold ${
+                                    isSetDone
+                                      ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                                      : "border border-[var(--border-control)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                                  }`}
                                 >
-                                  Reps / sec
-                                </label>
-                                <TextInput
-                                  id={`rep-${idx}-${sIdx}`}
-                                  type="number"
-                                  min={0}
-                                  max={300}
-                                  value={repVal}
-                                  onChange={(e) =>
-                                    updateRep(idx, sIdx, Number(e.target.value) || 0)
-                                  }
-                                />
+                                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>{isSetDone ? "Done" : "Mark Done"}</span>
+                                </button>
                               </div>
-                              <div>
-                                <label
-                                  htmlFor={`load-${idx}-${sIdx}`}
-                                  className="block text-[11px] text-[var(--text-secondary)]"
-                                >
-                                  Load (kg)
-                                </label>
-                                <TextInput
-                                  id={`load-${idx}-${sIdx}`}
-                                  type="number"
-                                  min={0}
-                                  max={200}
-                                  step="0.5"
-                                  value={row.loadPerSet[sIdx] ?? 0}
-                                  onChange={(e) =>
-                                    updateLoad(idx, sIdx, Number(e.target.value) || 0)
-                                  }
-                                />
+                              <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label
+                                    htmlFor={`rep-${idx}-${sIdx}`}
+                                    className="block text-[11px] text-[var(--text-secondary)]"
+                                  >
+                                    Reps / sec
+                                  </label>
+                                  <TextInput
+                                    id={`rep-${idx}-${sIdx}`}
+                                    type="number"
+                                    min={0}
+                                    max={300}
+                                    value={repVal}
+                                    onChange={(e) =>
+                                      updateRep(idx, sIdx, Number(e.target.value) || 0)
+                                    }
+                                  />
+                                </div>
+                                <div>
+                                  <label
+                                    htmlFor={`load-${idx}-${sIdx}`}
+                                    className="block text-[11px] text-[var(--text-secondary)]"
+                                  >
+                                    Load (kg)
+                                  </label>
+                                  <TextInput
+                                    id={`load-${idx}-${sIdx}`}
+                                    type="number"
+                                    min={0}
+                                    max={200}
+                                    step="0.5"
+                                    value={row.loadPerSet[sIdx] ?? 0}
+                                    onChange={(e) =>
+                                      updateLoad(idx, sIdx, Number(e.target.value) || 0)
+                                    }
+                                  />
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -767,6 +951,20 @@ export default function TrainPage() {
           </div>
         )}
       </ModalDialog>
+
+      {/* Floating Rest Timer Bar */}
+      {restTimer && (
+        <RestTimerBar
+          timer={restTimer}
+          soundEnabled={restSoundEnabled}
+          onToggleSound={() => setRestSoundEnabled((prev) => !prev)}
+          onAdjustSeconds={adjustRestTimer}
+          onTogglePause={() =>
+            setRestTimer((prev) => (prev ? { ...prev, paused: !prev.paused } : null))
+          }
+          onDismiss={() => setRestTimer(null)}
+        />
+      )}
     </div>
   );
 }

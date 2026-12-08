@@ -10,7 +10,7 @@ export type ActivityType =
   | "race"
   | "other";
 
-export type RecordingMethod = "gps" | "manual";
+export type RecordingMethod = "gps" | "manual" | "strava";
 export type ActivityStatus = "in_progress" | "interrupted" | "completed" | "discarded";
 
 export type GoalType =
@@ -121,6 +121,8 @@ export interface RunningActivity {
   notes: string | null;
   status: ActivityStatus;
   gps_interrupted: boolean;
+  /** Source-system identifier for imported activities (Strava activity id). */
+  external_id?: string | null;
   gps_points?: GpsPoint[];
   splits?: RunningSplit[];
   sync_status?: "synced" | "pending";
@@ -283,6 +285,44 @@ export interface GamificationProfile {
   total_strength_workouts: number;
   earned_achievements: EarnedAchievement[];
   transactions: XpTransaction[];
+}
+
+export interface StravaConnectionRecord {
+  user_id: string;
+  athlete_id: number;
+  athlete_name: string | null;
+  access_token: string;
+  refresh_token: string;
+  /** Token expiry as Unix epoch seconds, as returned by Strava. */
+  expires_at: number;
+  scope: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Token-free view of a Strava connection that is safe to send to the browser. */
+export interface StravaConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  athlete_name: string | null;
+  athlete_id: number | null;
+  last_synced_at: string | null;
+}
+
+export interface StravaSyncResult {
+  imported: number;
+  skipped_existing: number;
+  xp_awarded: number;
+  has_more: boolean;
+  last_synced_at: string;
+  runs: Array<{
+    id: string;
+    name: string;
+    distance_meters: number;
+    started_at: string;
+    xp_awarded: number;
+  }>;
 }
 
 export interface GpsConfig {

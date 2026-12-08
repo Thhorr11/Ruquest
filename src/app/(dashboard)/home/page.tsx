@@ -37,6 +37,10 @@ import {
   getWeekStartIso,
   toLocalDateIso,
 } from "@/lib/calculations/training";
+import {
+  deriveEffortBaseline,
+  getEffortGuideForActivity,
+} from "@/lib/calculations/effort";
 
 function formatShortTodayHeader(date: Date): string {
   const weekday = date.toLocaleDateString("en-US", { weekday: "short" });
@@ -142,6 +146,24 @@ export default function HomeDashboardPage() {
     todayWorkout?.workout_type === "strength_b";
   const isRecoveryDay = todayWorkout?.workout_type === "recovery";
   const isRestDay = todayWorkout?.workout_type === "rest";
+  const isRunDay =
+    todayWorkout?.workout_type === "easy_run" ||
+    todayWorkout?.workout_type === "long_run" ||
+    todayWorkout?.workout_type === "quality_run";
+
+  const todayRunActivityType =
+    todayWorkout?.workout_type === "quality_run"
+      ? "tempo_run"
+      : todayWorkout?.workout_type === "long_run"
+        ? "long_run"
+        : "easy_run";
+
+  const todayEffortGuide = isRunDay
+    ? getEffortGuideForActivity(
+        todayRunActivityType,
+        deriveEffortBaseline(activities, profile)
+      )
+    : null;
 
   const workoutXpReward = isStrengthDay ? 40 : isRecoveryDay ? 20 : isRestDay ? 0 : 50;
 
@@ -294,6 +316,18 @@ export default function HomeDashboardPage() {
                       .join(" · ")
                   : "No session scheduled today. Start an ad-hoc run or generate a plan."}
             </p>
+
+            {todayEffortGuide && (
+              <p className="mt-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                Effort cue:{" "}
+                <span className="text-[var(--text-primary)]">
+                  {todayEffortGuide.rpeRange} · {todayEffortGuide.talkTest}
+                </span>
+                {todayEffortGuide.fastPaceSec
+                  ? ` (${todayEffortGuide.paceRangeLabel})`
+                  : ""}
+              </p>
+            )}
 
             <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-semibold text-[var(--status-warning)]">
               <Flame className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

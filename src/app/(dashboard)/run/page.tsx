@@ -1,17 +1,25 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
+  Link2,
   MapPin,
   Pause,
   Play,
+  RefreshCw,
   SlidersHorizontal,
+  Smartphone,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useWorkspace } from "@/hooks/use-workspace-data";
+import { useWakeLock } from "@/hooks/use-wake-lock";
+import { EffortGuideCard } from "@/components/running/effort-guide-card";
 import { RouteMap } from "@/components/running/route-map";
 import {
   Button,
@@ -23,6 +31,23 @@ import {
   TextArea,
   TextInput,
 } from "@/components/ui/primitives";
+import {
+  deriveEffortBaseline,
+  evaluateLivePaceStatus,
+} from "@/lib/calculations/effort";
+import {
+  announceTestCue,
+  DEFAULT_AUDIO_PREFS,
+  formatSplitAnnouncement,
+  loadAudioCoachPrefs,
+  playChime,
+  saveAudioCoachPrefs,
+  speakAudioCue,
+  triggerHaptic,
+  type AudioCoachPreferences,
+  type AudioCueInterval,
+  type AudioCueLanguage,
+} from "@/lib/running/audio-coach";
 import {
   calculateAverageSpeedKmh,
   calculatePaceSecondsPerKm,
@@ -46,7 +71,13 @@ import {
   type ActiveGpsSessionDraft,
 } from "@/lib/storage/indexeddb";
 import { toLocalDateIso } from "@/lib/calculations/training";
-import type { ActivityType, GpsConfig, RunningActivity } from "@/types/domain";
+import type {
+  ActivityType,
+  GpsConfig,
+  RunningActivity,
+  StravaConnectionStatus,
+  StravaSyncResult,
+} from "@/types/domain";
 
 const RUN_TYPE_LABELS: Record<ActivityType, string> = {
   easy_run: "Easy Run",
@@ -59,8 +90,20 @@ const RUN_TYPE_LABELS: Record<ActivityType, string> = {
 };
 
 export default function RunPage() {
-  const { loading, activities, refresh } = useWorkspace();
+  const { loading, profile, activities, refresh } = useWorkspace();
   const [activeTab, setActiveTab] = useState<"gps" | "manual">("gps");
+
+  // Audio pace coach & screen wake lock preferences
+  const [audioPrefs, setAudioPrefs] = useState<AudioCoachPreferences>(DEFAULT_AUDIO_PREFS);
+  const [showAudioSettings, setShowAudioSettings] = useState(false);
+  const [keepScreenAwake, setKeepScreenAwake] = useState(true);
+  const [lastCueText, setLastCueText] = useState<string | null>(null);
+  const lastAnnouncedDistanceStepRef = useRef(0);
+  const lastAnnouncedTimeStepRef = useRef(0);
+
+  // Strava quick-sync state
+  const [stravaStatus, setStravaStatus] = useState<StravaConnectionStatus | null>(null);
+  const [syncingStrava, setSyncingStrava] = useState(false);
 
   // GPS tracking state
   const [gpsConfig, setGpsConfig] = useState<GpsConfig>(DEFAULT_GPS_CONFIG);
@@ -98,14 +141,62 @@ export default function RunPage() {
   // Expanded history activity for splits & route inspection
   const [expandedActivityId, setExpandedActivityId] = useState<string | null>(null);
 
-  // Check IndexedDB for interrupted GPS session on load
+  // Check IndexedDB for interrupted GPS session, audio coach prefs, and Strava status on load
   useEffect(() => {
+    setAudioPrefs(loadAudioCoachPrefs());
     void getActiveGpsDraft().then((draft) => {
       if (draft && draft.elapsed_seconds > 0) {
         setRecoveredDraft(draft);
       }
     });
+    void fetch("/api/integrations/strava/status", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: StravaConnectionStatus | null) => {
+        if (data) setStravaStatus(data);
+      })
+      .catch(() => {});
   }, []);
+
+  const wakeLock = useWakeLock(keepScreenAwake && trackingState === "running");
+
+  const effortBaseline = useMemo(
+    () => deriveEffortBaseline(activities, profile),
+    [activities, profile]
+  );
+
+  function updateAudioPrefs(patch: Partial<AudioCoachPreferences>) {
+    setAudioPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveAudioCoachPrefs(next);
+      return next;
+    });
+  }
+
+  async function handleQuickStravaSync() {
+    setSyncingStrava(true);
+    setSaveNotice(null);
+    try {
+      const res = await fetch("/api/integrations/strava/sync", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        setGpsError(data.error ?? "Unable to sync runs from Strava.");
+        return;
+      }
+      const result = data as StravaSyncResult;
+      setSaveNotice(
+        result.imported > 0
+          ? `Strava synced: imported ${result.imported} ${
+              result.imported === 1 ? "run" : "runs"
+            }${result.xp_awarded > 0 ? ` (+${result.xp_awarded} XP)` : ""}.`
+          : `Strava is up to date (${result.skipped_existing} existing runs verified).`
+      );
+      await refresh();
+    } catch {
+      setGpsError("Network error while syncing with Strava.");
+    } finally {
+      setSyncingStrava(false);
+    }
+  }
 
   // Stopwatch timer & GPS stale-signal monitor
   useEffect(() => {
@@ -191,6 +282,66 @@ export default function RunPage() {
     [sessionId, processedTrack.points]
   );
 
+  // Automatic spoken Audio Pace Cue when crossing distance (500m / 1km) or time (5min) milestones
+  useEffect(() => {
+    if (trackingState !== "running" || !audioPrefs.enabled) return;
+
+    if (audioPrefs.interval === "5min") {
+      const step = Math.floor(elapsedSeconds / 300);
+      if (step > 0 && step > lastAnnouncedTimeStepRef.current) {
+        lastAnnouncedTimeStepRef.current = step;
+        const zoneEval = evaluateLivePaceStatus(
+          currentPace ?? averagePace,
+          gpsActivityType,
+          effortBaseline
+        );
+        const text = formatSplitAnnouncement({
+          distanceMeters: processedTrack.totalDistanceMeters,
+          elapsedSeconds,
+          paceSecondsPerKm: averagePace,
+          language: audioPrefs.language,
+          zoneStatus: zoneEval?.status ?? null,
+        });
+        playChime("milestone");
+        triggerHaptic([40, 60, 40]);
+        speakAudioCue(text, audioPrefs.language);
+        setLastCueText(text);
+      }
+      return;
+    }
+
+    const stepMeters = audioPrefs.interval === "500m" ? 500 : 1000;
+    const step = Math.floor(processedTrack.totalDistanceMeters / stepMeters);
+    if (step > 0 && step > lastAnnouncedDistanceStepRef.current) {
+      lastAnnouncedDistanceStepRef.current = step;
+      const zoneEval = evaluateLivePaceStatus(
+        currentPace ?? averagePace,
+        gpsActivityType,
+        effortBaseline
+      );
+      const text = formatSplitAnnouncement({
+        distanceMeters: step * stepMeters,
+        elapsedSeconds,
+        paceSecondsPerKm: averagePace,
+        language: audioPrefs.language,
+        zoneStatus: zoneEval?.status ?? null,
+      });
+      playChime("milestone");
+      triggerHaptic([40, 60, 40]);
+      speakAudioCue(text, audioPrefs.language);
+      setLastCueText(text);
+    }
+  }, [
+    trackingState,
+    audioPrefs,
+    processedTrack.totalDistanceMeters,
+    elapsedSeconds,
+    averagePace,
+    currentPace,
+    gpsActivityType,
+    effortBaseline,
+  ]);
+
   function stopGeolocationWatch() {
     if (watchIdRef.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
       navigator.geolocation.clearWatch(watchIdRef.current);
@@ -268,7 +419,20 @@ export default function RunPage() {
     setGpsInterrupted(false);
     setGpsStaleWarning(false);
     setRecoveredDraft(null);
+    setLastCueText(null);
+    lastAnnouncedDistanceStepRef.current = 0;
+    lastAnnouncedTimeStepRef.current = 0;
     setTrackingState("running");
+    if (audioPrefs.enabled) {
+      playChime("start");
+      triggerHaptic(50);
+      speakAudioCue(
+        audioPrefs.language === "id"
+          ? "Lari dimulai. Jaga ritme napas tetap nyaman."
+          : "Run started. Settle into a comfortable rhythm.",
+        audioPrefs.language
+      );
+    }
     beginWatchPosition();
   }
 
@@ -276,10 +440,25 @@ export default function RunPage() {
     stopGeolocationWatch();
     setTrackingState("paused");
     setGpsStatus("Run paused (points preserved locally)");
+    if (audioPrefs.enabled) {
+      triggerHaptic(30);
+      speakAudioCue(
+        audioPrefs.language === "id" ? "Lari dijeda." : "Run paused.",
+        audioPrefs.language
+      );
+    }
   }
 
   function resumeGpsRun() {
     setTrackingState("running");
+    if (audioPrefs.enabled) {
+      playChime("start");
+      triggerHaptic(40);
+      speakAudioCue(
+        audioPrefs.language === "id" ? "Lari dilanjutkan." : "Run resumed.",
+        audioPrefs.language
+      );
+    }
     beginWatchPosition();
   }
 
@@ -514,11 +693,49 @@ export default function RunPage() {
       {saveNotice && (
         <div
           role="status"
-          className="rounded-lg border border-[var(--status-success)]/40 bg-[var(--status-success-soft)] px-4 py-3 text-sm font-semibold text-[var(--status-success)]"
+          className="rounded-[12px] border border-[var(--status-success)]/40 bg-[var(--status-success-soft)] px-4 py-3 text-sm font-semibold text-[var(--status-success)]"
         >
           {saveNotice}
         </div>
       )}
+
+      {/* Strava Quick-Sync Bar (Pocket GPS companion) */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
+        <div className="min-w-0">
+          <p className="text-xs font-bold text-[var(--text-primary)]">
+            {stravaStatus?.connected
+              ? `Strava Connected (${stravaStatus.athlete_name || "Athlete"})`
+              : "Running with your phone locked in a pocket?"}
+          </p>
+          <p className="text-xs text-[var(--text-secondary)]">
+            {stravaStatus?.connected
+              ? "Pull new runs recorded in the Strava app straight into RUNQUEST XP."
+              : "Connect Strava in Profile to import native Android GPS runs automatically."}
+          </p>
+        </div>
+        {stravaStatus?.connected ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={syncingStrava}
+            onClick={() => void handleQuickStravaSync()}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${syncingStrava ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
+            <span>{syncingStrava ? "Syncing..." : "Sync Strava"}</span>
+          </Button>
+        ) : (
+          <Link
+            href="/profile#strava"
+            className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[12px] border border-[var(--border-control)] bg-[var(--bg-elevated)] px-3.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+          >
+            <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+            <span>Connect Strava</span>
+          </Link>
+        )}
+      </div>
 
       {recoveredDraft && trackingState === "idle" && (
         <Panel className="border-[var(--status-warning)]">
@@ -706,6 +923,127 @@ export default function RunPage() {
             </div>
           )}
 
+          {/* Audio Pace Coach & Screen Wake Lock Controls */}
+          <div className="space-y-3 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={audioPrefs.enabled}
+                  onClick={() => updateAudioPrefs({ enabled: !audioPrefs.enabled })}
+                  className={`surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border px-3 text-xs font-semibold ${
+                    audioPrefs.enabled
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-control)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+                  }`}
+                >
+                  {audioPrefs.enabled ? (
+                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    Audio Cue: {audioPrefs.enabled ? `On (${audioPrefs.interval})` : "Off"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={keepScreenAwake}
+                  onClick={() => setKeepScreenAwake((prev) => !prev)}
+                  className={`surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border px-3 text-xs font-semibold ${
+                    keepScreenAwake
+                      ? "border-[var(--status-success)]/50 bg-[var(--status-success-soft)] text-[var(--status-success)]"
+                      : "border-[var(--border-control)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {wakeLock.active
+                      ? "Screen Awake Active"
+                      : keepScreenAwake
+                        ? "Keep Screen Awake: On"
+                        : "Keep Screen Awake: Off"}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    announceTestCue(audioPrefs.language);
+                    setLastCueText(
+                      audioPrefs.language === "id"
+                        ? "Test suara aktif (Bahasa Indonesia)."
+                        : "Voice test played (English)."
+                    );
+                  }}
+                  className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <Volume2 className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                  <span>Test Voice</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-expanded={showAudioSettings}
+                  onClick={() => setShowAudioSettings((prev) => !prev)}
+                  className="surface-enter inline-flex min-h-11 items-center gap-1.5 rounded-[10px] border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <span>Cue Options</span>
+                </button>
+              </div>
+            </div>
+
+            {showAudioSettings && (
+              <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2">
+                <div>
+                  <FieldLabel htmlFor="audio-interval">Announce progress every</FieldLabel>
+                  <SelectInput
+                    id="audio-interval"
+                    value={audioPrefs.interval}
+                    onChange={(e) =>
+                      updateAudioPrefs({ interval: e.target.value as AudioCueInterval })
+                    }
+                  >
+                    <option value="1km">Every 1 km</option>
+                    <option value="500m">Every 500 m</option>
+                    <option value="5min">Every 5 minutes</option>
+                  </SelectInput>
+                </div>
+                <div>
+                  <FieldLabel htmlFor="audio-lang">Voice language</FieldLabel>
+                  <SelectInput
+                    id="audio-lang"
+                    value={audioPrefs.language}
+                    onChange={(e) =>
+                      updateAudioPrefs({ language: e.target.value as AudioCueLanguage })
+                    }
+                  >
+                    <option value="id">Bahasa Indonesia</option>
+                    <option value="en">English</option>
+                  </SelectInput>
+                </div>
+              </div>
+            )}
+
+            {lastCueText && (
+              <p role="status" className="text-xs text-[var(--text-secondary)]">
+                Latest cue: <span className="text-[var(--text-primary)]">{lastCueText}</span>
+              </p>
+            )}
+          </div>
+
+          {/* No-Watch Effort Guide (Talk Test + Personalized Pace Zone) */}
+          <EffortGuideCard
+            activityType={gpsActivityType}
+            activities={activities}
+            profile={profile}
+            livePaceSecondsPerKm={trackingState === "running" ? (currentPace ?? averagePace) : null}
+            compact
+          />
+
           {/* Controls */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
@@ -835,6 +1173,13 @@ export default function RunPage() {
           </p>
 
           <form onSubmit={handleManualSubmit} className="mt-4 space-y-4">
+            <EffortGuideCard
+              activityType={manualType}
+              activities={activities}
+              profile={profile}
+              compact
+            />
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <FieldLabel htmlFor="man-date">Activity date</FieldLabel>
@@ -988,8 +1333,14 @@ export default function RunPage() {
                           <span className="text-base font-bold text-[var(--text-primary)]">
                             {RUN_TYPE_LABELS[run.activity_type] ?? run.activity_type}
                           </span>
-                          <StatusTag tone="neutral">
-                            {run.recording_method === "gps" ? "GPS" : "Manual"}
+                          <StatusTag
+                            tone={run.recording_method === "strava" ? "accent" : "neutral"}
+                          >
+                            {run.recording_method === "gps"
+                              ? "GPS"
+                              : run.recording_method === "strava"
+                                ? "Strava"
+                                : "Manual"}
                           </StatusTag>
                           {run.gps_interrupted && (
                             <StatusTag tone="warning">Partial GPS</StatusTag>

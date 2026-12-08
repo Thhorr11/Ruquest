@@ -6,6 +6,7 @@ import type {
   PlannedWorkout,
   RecoveryLog,
   RunningActivity,
+  StravaConnectionRecord,
   StrengthWorkout,
   UserGoal,
   UserProfile,
@@ -30,6 +31,7 @@ export interface LocalDatabaseFile {
   recovery_logs: RecoveryLog[];
   xp_transactions: XpTransaction[];
   earned_achievements: Array<{ user_id: string } & EarnedAchievement>;
+  strava_connections: Record<string, StravaConnectionRecord>;
 }
 
 const DATA_FILE_PATH = path.join(process.cwd(), ".runquest-local-data.json");
@@ -46,6 +48,7 @@ function emptyDb(): LocalDatabaseFile {
     recovery_logs: [],
     xp_transactions: [],
     earned_achievements: [],
+    strava_connections: {},
   };
 }
 

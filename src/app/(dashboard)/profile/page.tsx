@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Download, LogOut, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useWorkspace } from "@/hooks/use-workspace-data";
 import { ThemeToggleButton } from "@/components/theme-provider";
+import { StravaConnectCard } from "@/components/integrations/strava-connect-card";
 import {
   Button,
   FieldLabel,
@@ -199,6 +200,9 @@ export default function ProfilePage() {
         </div>
         <ThemeToggleButton />
       </Panel>
+
+      {/* Strava OAuth & Sync Integration */}
+      <StravaConnectCard onSynced={refresh} />
 
       {/* Personal & Training Preferences */}
       <Panel>

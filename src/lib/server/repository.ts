@@ -29,6 +29,7 @@ import type {
   QuestStatusView,
   RecoveryLog,
   RunningActivity,
+  StravaConnectionRecord,
   StrengthWorkout,
   UserGoal,
   UserProfile,
@@ -304,20 +305,24 @@ export async function createActivityAndEvaluate(
     const supabase = await createSupabaseServerClient();
     const admin = createSupabaseAdminClient();
     if (supabase) {
-      const { gps_points: _g, splits: _s, sync_status: _st, ...row } = activity;
+      const { gps_points: _g, splits: _s, sync_status: _st, external_id, ...baseRow } = activity;
+      const row = external_id ? { ...baseRow, external_id } : baseRow;
       await supabase.from("activities").upsert(row);
       if (normalizedPoints.length > 0) {
+        await supabase.from("gps_points").delete().eq("activity_id", activityId);
         await supabase.from("gps_points").insert(normalizedPoints);
       }
       if (splits.length > 0) {
+        await supabase.from("running_splits").delete().eq("activity_id", activityId);
         await supabase.from("running_splits").insert(splits);
       }
 
       let xpAwarded = 0;
       let xpReason = "not_eligible";
-      if (isValidRunForRecords(activity) && admin) {
+      const xpClient = admin ?? supabase;
+      if (isValidRunForRecords(activity) && xpClient) {
         const amount = ACTIVITY_XP_TABLE[activity.activity_type] ?? 50;
-        const { data } = await admin.rpc("award_xp_transaction", {
+        const { data } = await xpClient.rpc("award_xp_transaction", {
           p_user_id: userId,
           p_source_type: "activity",
           p_source_id: activityId,
@@ -461,8 +466,9 @@ export async function createWorkoutAndEvaluate(
       await supabase.from("workouts").upsert(row);
       let xpAwarded = 0;
       let xpReason = "not_eligible";
-      if (admin) {
-        const { data } = await admin.rpc("award_xp_transaction", {
+      const xpClient = admin ?? supabase;
+      if (xpClient) {
+        const { data } = await xpClient.rpc("award_xp_transaction", {
           p_user_id: userId,
           p_source_type: "workout",
           p_source_id: workoutId,
@@ -876,10 +882,86 @@ export async function deleteLocalAccount(userId: string): Promise<void> {
   db.recovery_logs = db.recovery_logs.filter((r) => r.user_id !== userId);
   db.xp_transactions = db.xp_transactions.filter((t) => t.user_id !== userId);
   db.earned_achievements = db.earned_achievements.filter((a) => a.user_id !== userId);
+  delete db.strava_connections[userId];
   for (const [token, session] of Object.entries(db.sessions)) {
     if (session.user_id === userId) {
       delete db.sessions[token];
     }
   }
+  writeLocalDb(db);
+}
+
+export async function getStravaConnection(
+  userId: string
+): Promise<StravaConnectionRecord | null> {
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      const { data } = await supabase
+        .from("strava_connections")
+        .select("*")
+        .eq("user_id", userId)
+        .maybeSingle();
+      return (data as StravaConnectionRecord | null) ?? null;
+    }
+  }
+
+  const db = readLocalDb();
+  return db.strava_connections[userId] ?? null;
+}
+
+export async function upsertStravaConnection(
+  record: Omit<StravaConnectionRecord, "created_at" | "updated_at"> & {
+    created_at?: string;
+  }
+): Promise<StravaConnectionRecord> {
+  const now = new Date().toISOString();
+  const full: StravaConnectionRecord = {
+    ...record,
+    created_at: record.created_at ?? now,
+    updated_at: now,
+  };
+
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("strava_connections")
+        .upsert(full, { onConflict: "user_id" })
+        .select("*")
+        .single();
+      if (!error && data) {
+        return data as StravaConnectionRecord;
+      }
+      if (error) {
+        throw new Error(
+          `Unable to save Strava connection (${error.message}). Make sure migration 0003_strava_integration.sql has been applied.`
+        );
+      }
+    }
+  }
+
+  const db = readLocalDb();
+  const existing = db.strava_connections[record.user_id];
+  const saved: StravaConnectionRecord = {
+    ...full,
+    created_at: existing?.created_at ?? full.created_at,
+  };
+  db.strava_connections[record.user_id] = saved;
+  writeLocalDb(db);
+  return saved;
+}
+
+export async function deleteStravaConnection(userId: string): Promise<void> {
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      await supabase.from("strava_connections").delete().eq("user_id", userId);
+      return;
+    }
+  }
+
+  const db = readLocalDb();
+  delete db.strava_connections[userId];
   writeLocalDb(db);
 }

@@ -15,6 +15,7 @@ import {
 } from "recharts";
 import { useWorkspace } from "@/hooks/use-workspace-data";
 import { Panel, StatePanel, StatusTag } from "@/components/ui/primitives";
+import { EffortZonesOverviewPanel } from "@/components/running/effort-guide-card";
 import {
   calculatePaceSecondsPerKm,
   calculatePersonalRecords,
@@ -31,7 +32,7 @@ import {
 } from "@/lib/calculations/training";
 
 export default function AnalyticsPage() {
-  const { loading, activities, workouts, goals } = useWorkspace();
+  const { loading, profile, activities, workouts, goals } = useWorkspace();
 
   const validRuns = useMemo(
     () => activities.filter(isValidRunForRecords),
@@ -308,6 +309,9 @@ export default function AnalyticsPage() {
           </Panel>
         </div>
       )}
+
+      {/* Training Pace Zones & Talk Test (No-Watch Pacing) */}
+      <EffortZonesOverviewPanel activities={activities} profile={profile} />
 
       {/* Personal Records & Goals */}
       <div className="grid gap-5 lg:grid-cols-2">
